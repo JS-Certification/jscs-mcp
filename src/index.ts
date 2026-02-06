@@ -19,13 +19,11 @@ app.use(cors());
 // ── OAuth routes (/.well-known/*, /authorize, /token, /register, /revoke) ──
 
 const serverUrl = new URL(env.SERVER_URL);
-const mcpUrl = new URL("/mcp", env.SERVER_URL);
 
 app.use(
   mcpAuthRouter({
     provider,
     issuerUrl: serverUrl,
-    resourceServerUrl: mcpUrl,
   }),
 );
 
@@ -42,7 +40,7 @@ const sessions = new Map<string, StreamableHTTPServerTransport>();
 const bearerAuth = requireBearerAuth({ verifier: provider });
 
 // POST /mcp — JSON-RPC requests
-app.post("/mcp", bearerAuth, express.json(), async (req, res) => {
+app.post("/", bearerAuth, express.json(), async (req, res) => {
   const sessionId = req.headers["mcp-session-id"] as string | undefined;
 
   // Existing session
@@ -78,7 +76,7 @@ app.post("/mcp", bearerAuth, express.json(), async (req, res) => {
 });
 
 // GET /mcp — SSE stream
-app.get("/mcp", bearerAuth, async (req, res) => {
+app.get("/", bearerAuth, async (req, res) => {
   const sessionId = req.headers["mcp-session-id"] as string | undefined;
   if (!sessionId || !sessions.has(sessionId)) {
     res.status(400).json({ error: "Invalid or missing session ID" });
@@ -89,7 +87,7 @@ app.get("/mcp", bearerAuth, async (req, res) => {
 });
 
 // DELETE /mcp — session cleanup
-app.delete("/mcp", bearerAuth, async (req, res) => {
+app.delete("/", bearerAuth, async (req, res) => {
   const sessionId = req.headers["mcp-session-id"] as string | undefined;
   if (!sessionId || !sessions.has(sessionId)) {
     res.status(404).json({ error: "Session not found" });
@@ -105,7 +103,7 @@ app.delete("/mcp", bearerAuth, async (req, res) => {
 
 app.listen(env.PORT, () => {
   console.error(`JSCS MCP Server listening on port ${env.PORT}`);
-  console.error(`  MCP endpoint: ${env.SERVER_URL}/mcp`);
+  console.error(`  MCP endpoint: ${env.SERVER_URL}/`);
   console.error(`  Health check: ${env.SERVER_URL}/health`);
   console.error(`  OAuth metadata: ${env.SERVER_URL}/.well-known/oauth-authorization-server`);
 });
