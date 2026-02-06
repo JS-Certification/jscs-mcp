@@ -13,6 +13,7 @@ const app = express();
 
 // ── Global middleware ────────────────────────────────────────────────
 
+app.set("trust proxy", 1); // Railway runs behind a reverse proxy
 app.use(cors());
 
 // ── OAuth routes (/.well-known/*, /authorize, /token, /register, /revoke) ──
