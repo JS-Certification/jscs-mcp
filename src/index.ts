@@ -1,33 +1,58 @@
-import { createServer as createHttpServer } from "node:http";
+import express from "express";
+import cors from "cors";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
+import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { createServer } from "./server.js";
 import { env } from "./config/env.js";
+import { JscsOAuthProvider } from "./auth/provider.js";
+
+const provider = new JscsOAuthProvider();
+const app = express();
+
+// ── Global middleware ────────────────────────────────────────────────
+
+app.use(cors());
+
+// ── OAuth routes (/.well-known/*, /authorize, /token, /register, /revoke) ──
+
+const serverUrl = new URL(env.SERVER_URL);
+const mcpUrl = new URL("/mcp", env.SERVER_URL);
+
+app.use(
+  mcpAuthRouter({
+    provider,
+    issuerUrl: serverUrl,
+    resourceServerUrl: mcpUrl,
+  }),
+);
+
+// ── Health check (unauthenticated) ───────────────────────────────────
+
+app.get("/health", (_req, res) => {
+  res.json({ status: "ok", version: "0.1.0" });
+});
+
+// ── MCP endpoint (OAuth-protected) ───────────────────────────────────
 
 const sessions = new Map<string, StreamableHTTPServerTransport>();
 
-async function handleMcpRequest(
-  req: import("node:http").IncomingMessage,
-  res: import("node:http").ServerResponse,
-) {
-  // Parse JSON body
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-  }
-  const body = JSON.parse(Buffer.concat(chunks).toString());
+const bearerAuth = requireBearerAuth({ verifier: provider });
 
+// POST /mcp — JSON-RPC requests
+app.post("/mcp", bearerAuth, express.json(), async (req, res) => {
   const sessionId = req.headers["mcp-session-id"] as string | undefined;
 
-  // Existing session — reuse transport
+  // Existing session
   if (sessionId && sessions.has(sessionId)) {
     const transport = sessions.get(sessionId)!;
-    await transport.handleRequest(req, res, body);
+    await transport.handleRequest(req, res, req.body);
     return;
   }
 
   // New session — must be an initialize request
-  if (!sessionId && isInitializeRequest(body)) {
+  if (!sessionId && isInitializeRequest(req.body)) {
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => crypto.randomUUID(),
       onsessioninitialized: (sid) => {
@@ -42,92 +67,44 @@ async function handleMcpRequest(
 
     const server = createServer();
     await server.connect(transport);
-    await transport.handleRequest(req, res, body);
+    await transport.handleRequest(req, res, req.body);
     return;
   }
 
-  // Invalid request
-  res.writeHead(400, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ error: "Invalid request. Missing session ID or not an initialize request." }));
-}
+  res.status(400).json({
+    error: "Invalid request. Missing session ID or not an initialize request.",
+  });
+});
 
-async function handleGetSse(
-  req: import("node:http").IncomingMessage,
-  res: import("node:http").ServerResponse,
-) {
+// GET /mcp — SSE stream
+app.get("/mcp", bearerAuth, async (req, res) => {
   const sessionId = req.headers["mcp-session-id"] as string | undefined;
   if (!sessionId || !sessions.has(sessionId)) {
-    res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "Invalid or missing session ID" }));
+    res.status(400).json({ error: "Invalid or missing session ID" });
     return;
   }
   const transport = sessions.get(sessionId)!;
   await transport.handleRequest(req, res);
-}
+});
 
-async function handleDeleteSession(
-  req: import("node:http").IncomingMessage,
-  res: import("node:http").ServerResponse,
-) {
+// DELETE /mcp — session cleanup
+app.delete("/mcp", bearerAuth, async (req, res) => {
   const sessionId = req.headers["mcp-session-id"] as string | undefined;
   if (!sessionId || !sessions.has(sessionId)) {
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "Session not found" }));
+    res.status(404).json({ error: "Session not found" });
     return;
   }
   const transport = sessions.get(sessionId)!;
   await transport.close();
   sessions.delete(sessionId);
-  res.writeHead(200);
-  res.end();
-}
-
-const httpServer = createHttpServer(async (req, res) => {
-  const url = new URL(req.url ?? "/", `http://localhost:${env.PORT}`);
-
-  // Health check
-  if (url.pathname === "/health" && req.method === "GET") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ status: "ok", version: "0.1.0" }));
-    return;
-  }
-
-  // MCP endpoint — require bearer token
-  if (url.pathname === "/mcp") {
-    const auth = req.headers.authorization;
-    if (auth !== `Bearer ${env.API_SECRET}`) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Unauthorized" }));
-      return;
-    }
-    try {
-      if (req.method === "POST") {
-        await handleMcpRequest(req, res);
-      } else if (req.method === "GET") {
-        await handleGetSse(req, res);
-      } else if (req.method === "DELETE") {
-        await handleDeleteSession(req, res);
-      } else {
-        res.writeHead(405);
-        res.end();
-      }
-    } catch (err) {
-      console.error("[http] Error handling MCP request:", err);
-      if (!res.headersSent) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Internal server error" }));
-      }
-    }
-    return;
-  }
-
-  // 404
-  res.writeHead(404);
-  res.end();
+  res.status(200).end();
 });
 
-httpServer.listen(env.PORT, () => {
+// ── Start server ─────────────────────────────────────────────────────
+
+app.listen(env.PORT, () => {
   console.error(`JSCS MCP Server listening on port ${env.PORT}`);
-  console.error(`  MCP endpoint: http://localhost:${env.PORT}/mcp`);
-  console.error(`  Health check: http://localhost:${env.PORT}/health`);
+  console.error(`  MCP endpoint: ${env.SERVER_URL}/mcp`);
+  console.error(`  Health check: ${env.SERVER_URL}/health`);
+  console.error(`  OAuth metadata: ${env.SERVER_URL}/.well-known/oauth-authorization-server`);
 });
