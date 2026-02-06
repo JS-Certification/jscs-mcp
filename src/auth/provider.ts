@@ -98,6 +98,7 @@ export class JscsOAuthProvider implements OAuthServerProvider {
       client_id: client.client_id,
       redirect_uri: params.redirectUri,
       code_challenge: params.codeChallenge,
+      code_challenge_method: "S256",
       response_type: "code",
     };
     if (params.state) oauthParams.state = params.state;
