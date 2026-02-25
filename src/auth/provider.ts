@@ -13,42 +13,61 @@ import type {
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { renderConsentPage } from "./consent-page.js";
 import { env } from "../config/env.js";
+import type { PersistentStore, StoredClient } from "./store.js";
 
-// ── In-Memory Clients Store ──────────────────────────────────────────
+// ── Token TTLs ───────────────────────────────────────────────────────
 
-class InMemoryClientsStore implements OAuthRegisteredClientsStore {
-  private clients = new Map<string, OAuthClientInformationFull>();
+const CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const ACCESS_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const REFRESH_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 
-  constructor() {
-    // Seed pre-configured client from env vars (survives container restarts)
+// ── Persistent Clients Store ─────────────────────────────────────────
+
+class PersistentClientsStore implements OAuthRegisteredClientsStore {
+  constructor(private store: PersistentStore) {}
+
+  async init(): Promise<void> {
+    // Seed pre-configured client from env vars
     if (env.OAUTH_CLIENT_ID) {
-      this.clients.set(env.OAUTH_CLIENT_ID, {
+      await this.store.setClient(env.OAUTH_CLIENT_ID, {
         client_id: env.OAUTH_CLIENT_ID,
         client_secret: env.OAUTH_CLIENT_SECRET,
         client_id_issued_at: Math.floor(Date.now() / 1000),
-        client_secret_expires_at: 0, // never expires
+        client_secret_expires_at: 0,
         redirect_uris: [],
         token_endpoint_auth_method: "client_secret_post",
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
         client_name: "Pre-configured Client",
-      } as OAuthClientInformationFull);
+      });
     }
   }
 
   async getClient(clientId: string): Promise<OAuthClientInformationFull | undefined> {
-    return this.clients.get(clientId);
+    const data = await this.store.getClient(clientId);
+    return data ? (data as unknown as OAuthClientInformationFull) : undefined;
   }
 
   async registerClient(
     client: OAuthClientInformationFull,
   ): Promise<OAuthClientInformationFull> {
-    this.clients.set(client.client_id, client);
+    const stored: StoredClient = {
+      client_id: client.client_id,
+      client_secret: client.client_secret,
+      client_id_issued_at: client.client_id_issued_at ?? Math.floor(Date.now() / 1000),
+      client_secret_expires_at: client.client_secret_expires_at ?? 0,
+      redirect_uris: client.redirect_uris ?? [],
+      token_endpoint_auth_method: client.token_endpoint_auth_method ?? "client_secret_post",
+      grant_types: client.grant_types ?? ["authorization_code"],
+      response_types: client.response_types ?? ["code"],
+      client_name: client.client_name ?? "Unknown Client",
+    };
+    await this.store.setClient(client.client_id, stored);
     return client;
   }
 }
 
-// ── Token / Code Storage ─────────────────────────────────────────────
+// ── Auth code storage (in-memory — short-lived, no need to persist) ──
 
 interface StoredCode {
   clientId: string;
@@ -56,44 +75,31 @@ interface StoredCode {
   createdAt: number;
 }
 
-interface StoredToken {
-  clientId: string;
-  scopes: string[];
-  expiresAt: number;
-  resource?: URL;
-  type: "access" | "refresh";
-}
-
-const CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
-const REFRESH_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-
 // ── OAuth Server Provider ────────────────────────────────────────────
 
 export class JscsOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
   private codes = new Map<string, StoredCode>();
-  private tokens = new Map<string, StoredToken>();
+  private store: PersistentStore;
 
-  constructor() {
-    this.clientsStore = new InMemoryClientsStore();
+  constructor(store: PersistentStore) {
+    this.store = store;
+    const clientsStore = new PersistentClientsStore(store);
+    this.clientsStore = clientsStore;
+    // Fire and forget — seed pre-configured client
+    clientsStore.init().catch((err) =>
+      console.error("[OAuth] Failed to seed pre-configured client:", err),
+    );
   }
 
-  /**
-   * GET /authorize — serve consent page
-   * POST /authorize — validate passphrase, issue code, redirect
-   */
   async authorize(
     client: OAuthClientInformationFull,
     params: AuthorizationParams,
     res: Response,
   ): Promise<void> {
-    // The SDK router calls us for both GET (show form) and POST (form submit).
-    // We distinguish by checking whether the request body has a passphrase.
     const req = (res as any).req;
     const isPost = req?.method === "POST";
 
-    // Build the set of OAuth params to preserve as hidden form fields
     const oauthParams: Record<string, string> = {
       client_id: client.client_id,
       redirect_uri: params.redirectUri,
@@ -119,7 +125,6 @@ export class JscsOAuthProvider implements OAuthServerProvider {
         return;
       }
 
-      // Passphrase correct — issue auth code and redirect
       const code = randomUUID();
       this.codes.set(code, {
         clientId: client.client_id,
@@ -134,7 +139,6 @@ export class JscsOAuthProvider implements OAuthServerProvider {
       return;
     }
 
-    // GET — show consent page
     res.status(200).type("html").send(
       renderConsentPage({
         clientName: client.client_name,
@@ -176,22 +180,24 @@ export class JscsOAuthProvider implements OAuthServerProvider {
     const accessToken = randomBytes(32).toString("hex");
     const refreshToken = randomBytes(32).toString("hex");
     const scopes = codeData.params.scopes ?? [];
+    const resource = codeData.params.resource?.toString();
 
-    this.tokens.set(accessToken, {
-      clientId: client.client_id,
-      scopes,
-      expiresAt: Date.now() + ACCESS_TOKEN_TTL_MS,
-      resource: codeData.params.resource,
-      type: "access",
-    });
-
-    this.tokens.set(refreshToken, {
-      clientId: client.client_id,
-      scopes,
-      expiresAt: Date.now() + REFRESH_TOKEN_TTL_MS,
-      resource: codeData.params.resource,
-      type: "refresh",
-    });
+    await Promise.all([
+      this.store.setToken(accessToken, {
+        clientId: client.client_id,
+        scopes,
+        expiresAt: Date.now() + ACCESS_TOKEN_TTL_MS,
+        resource,
+        type: "access",
+      }, ACCESS_TOKEN_TTL_MS),
+      this.store.setToken(refreshToken, {
+        clientId: client.client_id,
+        scopes,
+        expiresAt: Date.now() + REFRESH_TOKEN_TTL_MS,
+        resource,
+        type: "refresh",
+      }, REFRESH_TOKEN_TTL_MS),
+    ]);
 
     return {
       access_token: accessToken,
@@ -208,7 +214,7 @@ export class JscsOAuthProvider implements OAuthServerProvider {
     _scopes?: string[],
     _resource?: URL,
   ): Promise<OAuthTokens> {
-    const tokenData = this.tokens.get(refreshToken);
+    const tokenData = await this.store.getToken(refreshToken);
     if (!tokenData || tokenData.type !== "refresh") {
       throw new Error("Invalid refresh token");
     }
@@ -218,32 +224,33 @@ export class JscsOAuthProvider implements OAuthServerProvider {
     }
 
     if (Date.now() > tokenData.expiresAt) {
-      this.tokens.delete(refreshToken);
+      await this.store.deleteToken(refreshToken);
       throw new Error("Refresh token has expired");
     }
 
     // Revoke the old refresh token
-    this.tokens.delete(refreshToken);
+    await this.store.deleteToken(refreshToken);
 
     // Issue new token pair
     const newAccessToken = randomBytes(32).toString("hex");
     const newRefreshToken = randomBytes(32).toString("hex");
 
-    this.tokens.set(newAccessToken, {
-      clientId: client.client_id,
-      scopes: tokenData.scopes,
-      expiresAt: Date.now() + ACCESS_TOKEN_TTL_MS,
-      resource: tokenData.resource,
-      type: "access",
-    });
-
-    this.tokens.set(newRefreshToken, {
-      clientId: client.client_id,
-      scopes: tokenData.scopes,
-      expiresAt: Date.now() + REFRESH_TOKEN_TTL_MS,
-      resource: tokenData.resource,
-      type: "refresh",
-    });
+    await Promise.all([
+      this.store.setToken(newAccessToken, {
+        clientId: client.client_id,
+        scopes: tokenData.scopes,
+        expiresAt: Date.now() + ACCESS_TOKEN_TTL_MS,
+        resource: tokenData.resource,
+        type: "access",
+      }, ACCESS_TOKEN_TTL_MS),
+      this.store.setToken(newRefreshToken, {
+        clientId: client.client_id,
+        scopes: tokenData.scopes,
+        expiresAt: Date.now() + REFRESH_TOKEN_TTL_MS,
+        resource: tokenData.resource,
+        type: "refresh",
+      }, REFRESH_TOKEN_TTL_MS),
+    ]);
 
     return {
       access_token: newAccessToken,
@@ -255,13 +262,13 @@ export class JscsOAuthProvider implements OAuthServerProvider {
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
-    const tokenData = this.tokens.get(token);
+    const tokenData = await this.store.getToken(token);
     if (!tokenData || tokenData.type !== "access") {
       throw new Error("Invalid access token");
     }
 
     if (Date.now() > tokenData.expiresAt) {
-      this.tokens.delete(token);
+      await this.store.deleteToken(token);
       throw new Error("Access token has expired");
     }
 
@@ -270,7 +277,7 @@ export class JscsOAuthProvider implements OAuthServerProvider {
       clientId: tokenData.clientId,
       scopes: tokenData.scopes,
       expiresAt: Math.floor(tokenData.expiresAt / 1000),
-      resource: tokenData.resource,
+      resource: tokenData.resource ? new URL(tokenData.resource) : undefined,
     };
   }
 
@@ -278,6 +285,6 @@ export class JscsOAuthProvider implements OAuthServerProvider {
     _client: OAuthClientInformationFull,
     request: OAuthTokenRevocationRequest,
   ): Promise<void> {
-    this.tokens.delete(request.token);
+    await this.store.deleteToken(request.token);
   }
 }

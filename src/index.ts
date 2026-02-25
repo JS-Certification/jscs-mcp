@@ -7,8 +7,10 @@ import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middlew
 import { createServer } from "./server.js";
 import { env } from "./config/env.js";
 import { JscsOAuthProvider } from "./auth/provider.js";
+import { createStore } from "./auth/store.js";
 
-const provider = new JscsOAuthProvider();
+const store = createStore(env.REDIS_URL);
+const provider = new JscsOAuthProvider(store);
 const app = express();
 
 // ── Global middleware ────────────────────────────────────────────────
@@ -39,7 +41,7 @@ const sessions = new Map<string, StreamableHTTPServerTransport>();
 
 const bearerAuth = requireBearerAuth({ verifier: provider });
 
-// POST /mcp — JSON-RPC requests
+// POST / — JSON-RPC requests
 app.post("/", bearerAuth, express.json(), async (req, res) => {
   const sessionId = req.headers["mcp-session-id"] as string | undefined;
 
@@ -47,6 +49,40 @@ app.post("/", bearerAuth, express.json(), async (req, res) => {
   if (sessionId && sessions.has(sessionId)) {
     const transport = sessions.get(sessionId)!;
     await transport.handleRequest(req, res, req.body);
+    return;
+  }
+
+  // Stale session — tell client to re-initialize instead of generic 400
+  if (sessionId && !sessions.has(sessionId)) {
+    // If this is an initialize request with a stale session ID, allow re-init
+    if (isInitializeRequest(req.body)) {
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => crypto.randomUUID(),
+        onsessioninitialized: (sid) => {
+          sessions.set(sid, transport);
+        },
+      });
+
+      transport.onclose = () => {
+        const sid = transport.sessionId;
+        if (sid) sessions.delete(sid);
+      };
+
+      const server = createServer();
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+      return;
+    }
+
+    // Non-init request with stale session — tell client to reconnect
+    res.status(404).json({
+      jsonrpc: "2.0",
+      error: {
+        code: -32000,
+        message: "Session expired or server restarted. Please reconnect.",
+      },
+      id: req.body?.id ?? null,
+    });
     return;
   }
 
@@ -71,22 +107,34 @@ app.post("/", bearerAuth, express.json(), async (req, res) => {
   }
 
   res.status(400).json({
-    error: "Invalid request. Missing session ID or not an initialize request.",
+    jsonrpc: "2.0",
+    error: {
+      code: -32600,
+      message: "Bad request. Send an initialize request to start a new session.",
+    },
+    id: req.body?.id ?? null,
   });
 });
 
-// GET /mcp — SSE stream
+// GET / — SSE stream
 app.get("/", bearerAuth, async (req, res) => {
   const sessionId = req.headers["mcp-session-id"] as string | undefined;
   if (!sessionId || !sessions.has(sessionId)) {
-    res.status(400).json({ error: "Invalid or missing session ID" });
+    res.status(404).json({
+      jsonrpc: "2.0",
+      error: {
+        code: -32000,
+        message: "Session not found. Please reconnect.",
+      },
+      id: null,
+    });
     return;
   }
   const transport = sessions.get(sessionId)!;
   await transport.handleRequest(req, res);
 });
 
-// DELETE /mcp — session cleanup
+// DELETE / — session cleanup
 app.delete("/", bearerAuth, async (req, res) => {
   const sessionId = req.headers["mcp-session-id"] as string | undefined;
   if (!sessionId || !sessions.has(sessionId)) {

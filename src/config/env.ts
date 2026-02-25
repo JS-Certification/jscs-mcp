@@ -13,6 +13,7 @@ const envSchema = z.object({
   OAUTH_APPROVAL_SECRET: z.string().min(1, "OAUTH_APPROVAL_SECRET is required — passphrase for consent screen"),
   OAUTH_CLIENT_ID: z.string().optional(),
   OAUTH_CLIENT_SECRET: z.string().optional(),
+  REDIS_URL: z.string().optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;
